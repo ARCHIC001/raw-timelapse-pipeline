@@ -7,6 +7,8 @@
 - Edit keyframe #1 first, then **Copy → Paste Settings** to the remaining keyframes before adjusting each one so every XMP carries consistent `crs:*` tags.
 - Keep `ProcessVersion`, Lens Corrections, and Aspect/Crop consistent across keyframes. Avoid per-frame Auto Tone / Auto WB or dramatic AI-recomputed masks.
 - Select **all** keyframes (or all frames), press `Cmd+S` (`Metadata → Save Metadata to Files`) so `.xmp` sidecars exist before running `inject-xmp`.
+- **Embedded lens profiles (e.g. Nikon Z8/Z9 `.NEF`)**: when `crs:LensProfileIsEmbedded="True"`, each frame carries its own `crs:LensProfileDigest`. `inject-xmp` automatically strips the template's copied digest from non-keyframe XMPs so Lightroom Classic applies each RAW's native embedded correction cleanly.
+- **SubIFD previews**: `diagnose` inspects `IFD0`, `SubIFD` (`0x014A`), and `IFD1` to extract medium JPEG previews cleanly across Sony `.ARW` and Nikon `.NEF`.
 - After `inject-xmp` finishes, in LrC select the full sequence → `Metadata → Read Metadata from Files` → Export as high-quality JPEG (quality `80–95`) or 16-bit TIFF (`sRGB` or `Display P3`, no crop/watermark/output sharpening).
 
 ## 2. Color Management & Bit Depth

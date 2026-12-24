@@ -697,6 +697,10 @@ def cmd_inject_xmp(args):
         txt = template
         for attr in ("xmpMM:DocumentID", "xmpMM:OriginalDocumentID", "photoshop:EmbeddedXMPDigest"):
             txt = _remove_xml_attr(txt, attr)
+        # Flagship bodies with embedded lens profiles (e.g., Nikon Z8/Z9 NEF) carry a per-frame digest;
+        # strip the template's digest so Lightroom Classic reads each frame's own embedded profile cleanly.
+        if re.search(r'crs:LensProfileIsEmbedded="true"', txt, re.IGNORECASE):
+            txt = _remove_xml_attr(txt, "crs:LensProfileDigest")
 
         iid = f"xmp.iid:{uuid.uuid4()}"
         txt = _set_xml_attr(txt, "xmp:Rating", "5" if n_int in kf_set else "0")
