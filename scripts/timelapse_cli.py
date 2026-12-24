@@ -604,8 +604,10 @@ def cmd_inject_xmp(args):
             f = PchipInterpolator(x_kf, y_kf)
             interp_map[key] = f(nums)
 
-    # Exposure2012 curve based on measured preview stats (avoids blind EXIF stepping!)
-    exp_corr = np.zeros(len(nums), dtype=np.float64)
+    # Base keyframe Exposure2012 curve (always PCHIP-interpolate across keyframes so non-keyframes match!)
+    kf_exp = np.array([float(kf_crs[k].get("Exposure2012", "0.00")) for k in kf_nums], dtype=np.float64)
+    base_exp = PchipInterpolator(x_kf, kf_exp)(nums)
+    exp_corr = np.round(base_exp, 2)
     if args.exposure_mode != "none":
         if not args.stats_npz or not os.path.exists(args.stats_npz):
             raise RuntimeError("--stats-npz from `diagnose` is required when --exposure-mode != none")
@@ -619,10 +621,6 @@ def cmd_inject_xmp(args):
         top_log2 = s_top[sel]
         ev_cam = s_ev[sel]
         bias_arr = s_bias[sel]
-
-        # Base keyframe Exposure2012 curve (PCHIP across keyframes)
-        kf_exp = np.array([float(kf_crs[k].get("Exposure2012", "0.00")) for k in kf_nums], dtype=np.float64)
-        base_exp = PchipInterpolator(x_kf, kf_exp)(nums)
 
         # Optional EXIF sawtooth removal ONLY in hybrid mode when correlation confirms discrete steps
         exif_fix = np.zeros(len(nums), dtype=np.float64)
