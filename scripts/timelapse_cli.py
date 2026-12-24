@@ -122,25 +122,43 @@ def parse_raw_exif(path, extract_jpeg=False):
         exif = _read_ifd(f, exif_off, endian) if exif_off else {}
         jbytes = None
         if extract_jpeg:
-            joff = ifd0.get(0x0201)
-            jlen = ifd0.get(0x0202)
-            if isinstance(joff, int) and isinstance(jlen, int) and jlen > 10000:
+            # Collect valid JPEG preview candidates across IFD0, SubIFDs (Nikon NEF!), and IFD1.
+            cands = []
+            def _add_cand(ifd_map):
+                joff, jlen = ifd_map.get(0x0201), ifd_map.get(0x0202)
+                if isinstance(joff, int) and isinstance(jlen, int) and jlen > 10000:
+                    pos = f.tell()
+                    f.seek(joff)
+                    magic = f.read(3)
+                    f.seek(pos)
+                    if magic == b"\xff\xd8\xff":
+                        cands.append((jlen, joff))
+
+            _add_cand(ifd0)
+            sub_val = ifd0.get(0x014A)
+            if isinstance(sub_val, int):
+                _add_cand(_read_ifd(f, sub_val, endian))
+            elif isinstance(sub_val, bytes) and len(sub_val) >= 4:
+                offs = struct.unpack(endian + "I" * (len(sub_val) // 4), sub_val[: 4 * (len(sub_val) // 4)])
+                for off in offs:
+                    if off:
+                        _add_cand(_read_ifd(f, off, endian))
+            # Check IFD1 fallback
+            f.seek(ifd0_off)
+            n_ent = struct.unpack(endian + "H", f.read(2))[0]
+            f.seek(ifd0_off + 2 + n_ent * 12)
+            nxt = f.read(4)
+            if len(nxt) == 4:
+                next_off = struct.unpack(endian + "I", nxt)[0]
+                if next_off:
+                    _add_cand(_read_ifd(f, next_off, endian))
+
+            if cands:
+                # Prefer medium preview (80KB..2.2MB) for speed & crispness; else largest JPEG
+                med = [c for c in cands if 80_000 <= c[0] <= 2_200_000]
+                jlen, joff = max(med) if med else max(cands)
                 f.seek(joff)
                 jbytes = f.read(jlen)
-            else:
-                # Fallback: check next IFD chain for embedded JPEG preview
-                f.seek(ifd0_off)
-                n_ent = struct.unpack(endian + "H", f.read(2))[0]
-                f.seek(ifd0_off + 2 + n_ent * 12)
-                nxt = f.read(4)
-                if len(nxt) == 4:
-                    next_off = struct.unpack(endian + "I", nxt)[0]
-                    if next_off:
-                        ifd1 = _read_ifd(f, next_off, endian)
-                        joff, jlen = ifd1.get(0x0201), ifd1.get(0x0202)
-                        if isinstance(joff, int) and isinstance(jlen, int) and jlen > 10000:
-                            f.seek(joff)
-                            jbytes = f.read(jlen)
         dt_str = exif.get(0x9003) or exif.get(0x9004) or ifd0.get(0x0132) or ""
         subsec = exif.get(0x9291, "")
         tz = exif.get(0x9011, "+00:00")
