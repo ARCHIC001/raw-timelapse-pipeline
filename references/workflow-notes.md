@@ -62,3 +62,7 @@ All masters and music edits use the same long-edge presets. The encoder defaults
 For 4K, verify a full-duration video-stream average of 65–80 Mbps, including any black end card. Run `verify --require-delivery-rates` on the final files. The report separates video rate from container rate including audio. For custom music renders, carry these presets into the final encoding step. Prefer two-pass x265 when a static outro causes undershoot. Recheck before replacing previous versions. Retain full source aspect by default.
 
 For the 4K 75 Mbps preset, VideoToolbox probes constant bitrate support. If supported it enables this mode. Always recheck measured average after rendering.
+
+## Music + Logo Outro
+
+Use `add-music` whenever delivering a scored edit. By default it resolves the logo from `--logo`, `$RAW_TIMELAPSE_LOGO`, or `~/.config/raw-timelapse-pipeline/logo.png` (keep personal assets outside git), tight-crops visible artwork to `0.30×` frame width centered on pure black (`bt709`, TV range), fades the final `0.56s` of footage to black, holds the logo for `~1.56s` within a `2.48s` card, and normalizes the music body linearly toward `-14 LUFS` (true-peak capped at `-1.0 dBTP`). Because black end cards reduce hardware encoder average bitrate, `add-music` defaults to two-pass `libx265` at the full-duration delivery preset (`8K/4K/FHD` = `300/75/20 Mbps`). Always finish with `verify --require-delivery-rates`. Pass `--no-logo` only when explicitly requesting a music video without an end card.

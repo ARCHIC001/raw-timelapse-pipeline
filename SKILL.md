@@ -98,3 +98,15 @@ All masters and music edits use the same long-edge presets. The encoder defaults
 | 1920 | FHD | 20 |
 
 For 4K, verify a full-duration video-stream average of 65–80 Mbps, including any black end card. Run `verify --require-delivery-rates` on the final files. The report separates video rate from container rate including audio. For custom music renders, carry these presets into the final encoding step. Prefer two-pass x265 when a static outro causes undershoot. Recheck before replacing previous versions. Retain full source aspect by default.
+
+## Music + Logo Outro (default for music edits)
+
+Whenever adding background music to a delivered video, **always append a centered black-background logo outro** (default visible logo width = **`0.30`× frame width**, `2.48s` fade-in/hold/fade-out after a `0.56s` fade-to-black tail) unless explicitly asked to omit it with `--no-logo`. Keep personal logo assets outside the repository (`$RAW_TIMELAPSE_LOGO` or `~/.config/raw-timelapse-pipeline/logo.png`, or pass `--logo /path/to/logo.png`).
+
+```bash
+$CLI add-music --video out/timelapse_4K.mp4 --audio /path/to/track.mp3 \
+  --audio-start 104.05 --output out/timelapse_music_4K.mp4 --report out/music_4k.json
+$CLI verify --require-delivery-rates --videos out/timelapse_music_4K.mp4 --output out/verify_music.json
+```
+
+`add-music` tight-crops the logo artwork, scales its visible width to `0.30×` frame width centered on pure black (`bt709` TV range), applies sample-accurate `atrim` + linear loudness gain (clamped to `-1.0 dBTP` to prevent clipping/pumping), and defaults to `libx265` two-pass at the matching delivery bitrate preset (`8K/4K/FHD` = `300/75/20 Mbps`) so the static outro does not push the 4K video-stream average below `65 Mbps`.

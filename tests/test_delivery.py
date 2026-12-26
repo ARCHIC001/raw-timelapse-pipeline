@@ -1,4 +1,5 @@
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -24,3 +25,23 @@ class DeliveryRates(unittest.TestCase):
             row=cli._video_rate(dict(width=2560,height=3840,bit_rate=str(bps)))
             self.assertIs(row["within_4k_range"],valid)
             self.assertEqual(row["default_target_mbps"],75)
+
+    def test_logo_canvas_centering_and_ratio(self):
+        from PIL import Image
+        import numpy as np
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / "logo.png"
+            out = Path(d) / "canvas.png"
+            im = Image.new("RGBA", (400, 200), (0, 0, 0, 0))
+            for y in range(60, 100):
+                for x in range(50, 250):
+                    im.putpixel((x, y), (255, 255, 255, 255))
+            im.save(src)
+            info = cli._render_logo_canvas(str(src), 1000, 500, 0.30, str(out))
+            self.assertEqual(info["logo_w"], 300)
+            self.assertEqual(info["x"], 350)
+            arr = np.array(Image.open(out))
+            self.assertEqual(arr.shape, (500, 1000, 3))
+            ys, xs = np.where(arr.max(axis=2) > 128)
+            self.assertAlmostEqual((xs.min() + xs.max()) / 2, 499.5, delta=1.5)
+            self.assertAlmostEqual((ys.min() + ys.max()) / 2, 249.5, delta=1.5)

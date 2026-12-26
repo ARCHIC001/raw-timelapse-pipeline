@@ -7,6 +7,7 @@ Optimized end-to-end workflow for Lightroom Classic keyframe & RAW time-lapse sy
   inject-xmp  - Safe keyframe PCHIP (Mired WB) interpolation & measured pre-deflicker XMP writer
   analyze     - Linear-light global deflicker, conservative flash suppression & chroma smoothing
   encode      - Fast LUT + compact yuv420p10le pipe, sequential multi-target, auto VideoToolbox/x265
+  add-music   - Add music + centered black-background logo outro (0.30x width) at delivery bitrates
   verify      - ffprobe specs check, fast -ss contact sheet & decoded MP4 smoothness metrics
 """
 import argparse
@@ -21,6 +22,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import uuid
 import xml.etree.ElementTree as ET
 from collections import Counter
@@ -1307,7 +1309,238 @@ def cmd_encode(args):
 
 
 # -----------------------------
-# Subcommand 6: verify
+# Subcommand 6: add-music
+# -----------------------------
+
+DEFAULT_LOGO_PATH = os.path.expanduser("~/.config/raw-timelapse-pipeline/logo.png")
+
+
+def _resolve_logo(logo_arg=""):
+    candidates = [logo_arg, os.environ.get("RAW_TIMELAPSE_LOGO", ""), DEFAULT_LOGO_PATH]
+    for path in candidates:
+        if path:
+            exp = os.path.expanduser(path)
+            if os.path.isfile(exp):
+                return exp
+    raise RuntimeError(
+        "No logo image found for music outro. Pass --logo /path/to/logo.png, "
+        "set RAW_TIMELAPSE_LOGO, or save one at ~/.config/raw-timelapse-pipeline/logo.png "
+        "(use --no-logo to opt out explicitly)."
+    )
+
+
+def _render_logo_canvas(logo_path, width, height, width_ratio, out_path):
+    from PIL import Image
+    _, np, _, _ = _lazy_cv_stack()
+
+    if not (0.05 <= width_ratio <= 0.95):
+        raise ValueError(f"--logo-width-ratio must be in [0.05, 0.95], got {width_ratio}")
+    im = Image.open(logo_path).convert("RGBA")
+    arr = np.array(im)
+    alpha = arr[:, :, 3]
+    if int(alpha.min()) < 250:
+        mask = alpha > 16
+    else:
+        mask = arr[:, :, :3].max(axis=2) > 20
+        # Treat dark background luminance as transparency for RGB logos on black
+        lum = arr[:, :, :3].max(axis=2)
+        arr[:, :, 3] = lum
+        im = Image.fromarray(arr, mode="RGBA")
+    ys, xs = np.where(mask)
+    if len(xs) == 0:
+        raise RuntimeError(f"Logo image appears blank: {logo_path}")
+    crop = im.crop((int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1))
+    target_w = max(2, int(round(width * width_ratio)))
+    target_h = max(2, int(round(crop.height * (target_w / crop.width))))
+    if target_h > height:
+        target_h = height
+        target_w = max(2, int(round(crop.width * (target_h / crop.height))))
+    resized = crop.resize((target_w, target_h), Image.Resampling.LANCZOS)
+    canvas = Image.new("RGB", (width, height), (0, 0, 0))
+    px = (width - target_w) // 2
+    py = (height - target_h) // 2
+    canvas.paste(resized, (px, py), resized)
+    canvas.save(out_path, format="PNG")
+    return {"logo_w": target_w, "logo_h": target_h, "x": px, "y": py}
+
+
+def _measure_loudness(audio_path, start_s, dur_s):
+    af = f"atrim=start={start_s:.6f}:duration={dur_s:.6f},asetpts=PTS-STARTPTS,loudnorm=I=-14:TP=-1.0:LRA=11:print_format=json"
+    proc = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-i", audio_path, "-vn", "-af", af, "-f", "null", "-"],
+        capture_output=True, text=True, check=True,
+    )
+    m = re.search(r"\{[^{}]*\"input_i\"[^{}]*\}", proc.stderr, re.S)
+    if not m:
+        raise RuntimeError("Could not parse loudnorm measurement JSON from ffmpeg output.")
+    data = json.loads(m.group(0))
+    return float(data["input_i"]), float(data["input_tp"])
+
+
+def cmd_add_music(args):
+    if not os.path.isfile(args.video):
+        raise RuntimeError(f"Missing video: {args.video}")
+    if not os.path.isfile(args.audio):
+        raise RuntimeError(f"Missing audio: {args.audio}")
+
+    raw_probe = subprocess.check_output([
+        "ffprobe", "-v", "error", "-select_streams", "v:0",
+        "-show_entries", "stream=width,height,r_frame_rate,nb_frames,duration,color_space,color_primaries,color_transfer,color_range",
+        "-show_entries", "format=duration",
+        "-of", "json", args.video,
+    ], text=True)
+    meta = json.loads(raw_probe)
+    st = meta["streams"][0]
+    w, h = int(st["width"]), int(st["height"])
+    fps_num, fps_den = [float(v) for v in st["r_frame_rate"].split("/")]
+    fps = fps_num / fps_den
+    vid_dur = float(meta["format"].get("duration", st.get("duration", 0.0)))
+    nb_frames = int(st.get("nb_frames") or round(vid_dur * fps))
+    vid_dur = nb_frames / fps
+
+    use_logo = not args.no_logo
+    logo_path = _resolve_logo(args.logo) if use_logo else None
+    outro_frames = int(round(args.outro_sec * fps)) if use_logo else 0
+    outro_dur = outro_frames / fps
+    total_dur = (nb_frames + outro_frames) / fps
+
+    # Auto delivery bitrate from long edge (v0.2.0 presets)
+    label = _delivery_label(w, h)
+    bitrate = args.bitrate or (f"{DELIVERY_MBPS[label]}M" if label in DELIVERY_MBPS else "75M")
+
+    # Measure loudness on main video body so climax stays consistent & unclipped
+    if args.gain_db is not None:
+        gain_db = float(args.gain_db)
+        meas_i = meas_tp = None
+    else:
+        meas_i, meas_tp = _measure_loudness(args.audio, args.audio_start, vid_dur)
+        gain_db = min(args.target_lufs - meas_i, -1.0 - meas_tp)
+
+    af_in = min(args.audio_fade_in, total_dur * 0.4)
+    af_out = min(args.audio_fade_out, max(0.0, total_dur - af_in))
+    af_out_st = max(0.0, total_dur - af_out)
+    audio_chain = (
+        f"atrim=start={args.audio_start:.6f}:duration={total_dur:.6f},asetpts=PTS-STARTPTS,"
+        f"afade=t=in:st=0:d={af_in:.6f}:curve=qsin,"
+        f"afade=t=out:st={af_out_st:.6f}:d={af_out:.6f}:curve=qsin,"
+        f"volume={gain_db:.2f}dB,aresample=48000"
+    )
+
+    out_dir = os.path.dirname(os.path.abspath(args.output))
+    os.makedirs(out_dir, exist_ok=True)
+    logo_info = None
+
+    if not use_logo:
+        cmd = [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-i", args.video, "-i", args.audio,
+            "-map", "0:v:0", "-map", "1:a:0",
+            "-c:v", "copy",
+            "-af", audio_chain,
+            "-c:a", "aac", "-b:a", args.audio_bitrate, "-ar", "48000", "-ac", "2",
+            "-t", f"{total_dur:.6f}", "-movflags", "+faststart",
+            args.output,
+        ]
+        subprocess.check_call(cmd)
+        enc_used = "copy"
+    else:
+        with tempfile.TemporaryDirectory(prefix="rtl_outro_") as tmpdir:
+            canvas_png = os.path.join(tmpdir, "logo_canvas.png")
+            logo_info = _render_logo_canvas(logo_path, w, h, args.logo_width_ratio, canvas_png)
+            vf_fade = min(args.video_fade_out, vid_dur * 0.25)
+            vf_st = max(0.0, vid_dur - vf_fade)
+            breath = min(0.08, outro_dur * 0.05)
+            li_d = min(0.36, outro_dur * 0.25)
+            lo_d = min(0.48, outro_dur * 0.30)
+            lo_st = max(breath + li_d, outro_dur - lo_d)
+            fc = (
+                f"[0:v]fade=t=out:st={vf_st:.6f}:d={vf_fade:.6f}:color=black,setsar=1,format=yuv420p10le[main];"
+                f"[1:v]scale=out_color_matrix=bt709:out_range=tv,format=yuv420p10le,"
+                f"fade=t=in:st={breath:.6f}:d={li_d:.6f}:color=black,"
+                f"fade=t=out:st={lo_st:.6f}:d={lo_d:.6f}:color=black,setsar=1[outro];"
+                f"[main][outro]concat=n=2:v=1:a=0,format=yuv420p10le[vout];"
+                f"[2:a]{audio_chain}[aout]"
+            )
+            common_in = [
+                "-i", args.video,
+                "-loop", "1", "-framerate", st["r_frame_rate"], "-t", f"{outro_dur:.6f}", "-i", canvas_png,
+                "-i", args.audio,
+            ]
+            color_flags = [
+                "-pix_fmt", "yuv420p10le",
+                "-color_primaries", "bt709", "-color_trc", "iec61966-2-1",
+                "-colorspace", "bt709", "-color_range", "tv",
+                "-tag:v", "hvc1",
+            ]
+            if args.encoder == "videotoolbox":
+                subprocess.check_call([
+                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                    *common_in,
+                    "-filter_complex", fc,
+                    "-map", "[vout]", "-map", "[aout]",
+                    "-c:v", "hevc_videotoolbox", "-profile:v", "main10", "-b:v", bitrate,
+                    *color_flags,
+                    "-c:a", "aac", "-b:a", args.audio_bitrate, "-ar", "48000", "-ac", "2",
+                    "-t", f"{total_dur:.6f}", "-movflags", "+faststart",
+                    args.output,
+                ])
+                enc_used = "hevc_videotoolbox"
+            else:
+                stats_file = os.path.join(tmpdir, "x265_2pass.log")
+                x265_common = "log-level=error:colorprim=bt709:transfer=iec61966-2-1:colormatrix=bt709:range=limited"
+                subprocess.check_call([
+                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                    *common_in,
+                    "-filter_complex",
+                    fc.replace(f";[2:a]{audio_chain}[aout]", ""),
+                    "-map", "[vout]", "-an",
+                    "-c:v", "libx265", "-profile:v", "main10", "-preset", args.preset, "-b:v", bitrate,
+                    "-x265-params", f"pass=1:stats={stats_file}:{x265_common}",
+                    "-pix_fmt", "yuv420p10le", "-t", f"{total_dur:.6f}",
+                    "-f", "null", "-",
+                ])
+                subprocess.check_call([
+                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                    *common_in,
+                    "-filter_complex", fc,
+                    "-map", "[vout]", "-map", "[aout]",
+                    "-c:v", "libx265", "-profile:v", "main10", "-preset", args.preset, "-b:v", bitrate,
+                    "-x265-params", f"pass=2:stats={stats_file}:{x265_common}",
+                    *color_flags,
+                    "-c:a", "aac", "-b:a", args.audio_bitrate, "-ar", "48000", "-ac", "2",
+                    "-t", f"{total_dur:.6f}", "-movflags", "+faststart",
+                    args.output,
+                ])
+                enc_used = "libx265-2pass"
+
+    report = {
+        "output": os.path.abspath(args.output),
+        "source_video": os.path.abspath(args.video),
+        "audio": os.path.abspath(args.audio),
+        "audio_start_s": round(args.audio_start, 3),
+        "video_dur_s": round(vid_dur, 3),
+        "outro_dur_s": round(outro_dur, 3),
+        "total_dur_s": round(total_dur, 3),
+        "resolution": f"{w}x{h}",
+        "encoder": enc_used,
+        "target_bitrate": bitrate,
+        "logo": os.path.abspath(logo_path) if logo_path else None,
+        "logo_width_ratio": args.logo_width_ratio if use_logo else None,
+        "logo_placement": logo_info,
+        "audio_measured_i_lufs": meas_i,
+        "audio_measured_tp_dbtp": meas_tp,
+        "audio_gain_db": round(gain_db, 2),
+    }
+    if args.report:
+        _write_json(args.report, report)
+    print(
+        f"Success! Music+{'logo' if use_logo else 'no-logo'} video written: {args.output} "
+        f"({w}x{h}, {total_dur:.2f}s, {enc_used} {bitrate}, gain {gain_db:+.2f} dB)."
+    )
+
+
+# -----------------------------
+# Subcommand 7: verify
 # -----------------------------
 
 def cmd_verify(args):
@@ -1473,6 +1706,27 @@ def main():
     p_enc.add_argument("--motion-params",type=int,choices=[2,4,5],help="Override automatic model selection")
     p_enc.add_argument("--fast-colour",action="store_true")
     p_enc.set_defaults(func=cmd_encode)
+
+    p_mus = sub.add_parser("add-music", help="Add music + black-background centered logo outro (0.30x width) at delivery bitrates.")
+    p_mus.add_argument("--video", required=True)
+    p_mus.add_argument("--audio", required=True)
+    p_mus.add_argument("--audio-start", type=float, default=0.0)
+    p_mus.add_argument("--logo", default="", help="Logo image path (defaults to $RAW_TIMELAPSE_LOGO or ~/.config/raw-timelapse-pipeline/logo.png)")
+    p_mus.add_argument("--no-logo", action="store_true", help="Explicitly skip the black-background logo outro")
+    p_mus.add_argument("--logo-width-ratio", type=float, default=0.30)
+    p_mus.add_argument("--outro-sec", type=float, default=2.48)
+    p_mus.add_argument("--video-fade-out", type=float, default=0.56)
+    p_mus.add_argument("--audio-fade-in", type=float, default=0.25)
+    p_mus.add_argument("--audio-fade-out", type=float, default=2.28)
+    p_mus.add_argument("--target-lufs", type=float, default=-14.0)
+    p_mus.add_argument("--gain-db", type=float, default=None)
+    p_mus.add_argument("--audio-bitrate", default="256k")
+    p_mus.add_argument("--bitrate", default="", help="Override auto delivery bitrate (8K=300M, 4K=75M, FHD=20M)")
+    p_mus.add_argument("--encoder", choices=["x265-2pass", "videotoolbox"], default="x265-2pass")
+    p_mus.add_argument("--preset", default="fast")
+    p_mus.add_argument("--report", default="")
+    p_mus.add_argument("--output", required=True, help="Output music MP4 path")
+    p_mus.set_defaults(func=cmd_add_music)
 
     p_ver = sub.add_parser("verify", help="Verify final MP4 metadata, fast contact sheet & decoded smoothness.")
     p_ver.add_argument("--videos", nargs="+", required=True)
