@@ -159,18 +159,18 @@ def parse_raw_exif(path, extract_jpeg=False):
                 jlen, joff = max(med) if med else max(cands)
                 f.seek(joff)
                 jbytes = f.read(jlen)
-        dt_str = exif.get(0x9003) or exif.get(0x9004) or ifd0.get(0x0132) or ""
-        subsec = exif.get(0x9291, "")
+        dt_str = exif.get(0x9003) or ifd0.get(0x9003) or exif.get(0x9004) or ifd0.get(0x0132) or ""
+        subsec = exif.get(0x9291, "") or ifd0.get(0x9291, "")
         tz = exif.get(0x9011, "+00:00")
-        et_raw = exif.get(0x829A)
-        fn_raw = exif.get(0x829D)
-        iso = exif.get(0x8827)
+        et_raw = exif.get(0x829A) or ifd0.get(0x829A)
+        fn_raw = exif.get(0x829D) or ifd0.get(0x829D)
+        iso = exif.get(0x8827) or ifd0.get(0x8827)
         if isinstance(iso, bytes) and len(iso) >= 2:
             iso = struct.unpack(endian + "H", iso[:2])[0]
         et = _rat(et_raw)
         fn = _rat(fn_raw)
-        bias_raw = exif.get(0x9204)
-        bv_raw = exif.get(0x9203)
+        bias_raw = exif.get(0x9204) or ifd0.get(0x9204)
+        bv_raw = exif.get(0x9203) or ifd0.get(0x9203)
         ev_cam = None
         if et and fn and iso and iso > 0:
             ev_cam = math.log2(fn * fn / et) - math.log2(iso / 100.0)
@@ -199,9 +199,9 @@ def parse_raw_exif(path, extract_jpeg=False):
             "bias_raw": list(bias_raw) if isinstance(bias_raw, tuple) else None,
             "bv": _rat(bv_raw),
             "bv_raw": list(bv_raw) if isinstance(bv_raw, tuple) else None,
-            "focal": _rat(exif.get(0x920A)),
-            "exp_prog": exif.get(0x8822),
-            "wb_mode": exif.get(0xA403),
+            "focal": _rat(exif.get(0x920A) or ifd0.get(0x920A)),
+            "exp_prog": exif.get(0x8822) if exif.get(0x8822) is not None else ifd0.get(0x8822),
+            "wb_mode": exif.get(0xA403) if exif.get(0xA403) is not None else ifd0.get(0xA403),
             "ev_cam": ev_cam,
         }, jbytes
 
@@ -680,6 +680,28 @@ def cmd_inject_xmp(args):
             idx_k = int(np.where(nums == kn)[0][0])
             exp_corr[idx_k] = round(float(kf_crs[kn].get("Exposure2012", "0.00")), 2)
 
+    # Detect differing ToneCurvePV2012 point curves across keyframes -> smooth 11-point PCHIP morph!
+    tc_blocks = []
+    for k in kf_nums:
+        m_tc = re.search(r"<crs:ToneCurvePV2012>.*?</crs:ToneCurvePV2012>", kf_txts[k], re.S)
+        tc_blocks.append(m_tc.group(0) if m_tc else "")
+    morph_tc = bool(all(tc_blocks) and len(set(tc_blocks)) > 1)
+    tc_grid_x = np.array([0, 26, 51, 77, 102, 128, 153, 179, 204, 230, 255], dtype=int)
+    tc_frame_y = None
+    if morph_tc:
+        kf_gy = []
+        for blk in tc_blocks:
+            pts = re.findall(r"<rdf:li>(\d+),\s*(\d+)</rdf:li>", blk)
+            px = np.array([int(a) for a, _ in pts], dtype=np.float64)
+            py = np.array([int(b) for _, b in pts], dtype=np.float64)
+            kf_gy.append(PchipInterpolator(px, py)(tc_grid_x))
+        kf_gy = np.array(kf_gy)
+        tc_frame_y = np.zeros((len(nums), len(tc_grid_x)), dtype=int)
+        for j in range(len(tc_grid_x)):
+            tc_frame_y[:, j] = np.clip(np.round(PchipInterpolator(x_kf, kf_gy[:, j])(nums)), 0, 255).astype(int)
+        for i in range(len(nums)):
+            tc_frame_y[i] = np.maximum.accumulate(tc_frame_y[i])
+
     now_iso = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
     kf_set = set(kf_nums)
     written = 0
@@ -703,8 +725,10 @@ def cmd_inject_xmp(args):
             txt = _remove_xml_attr(txt, "crs:LensProfileDigest")
 
         iid = f"xmp.iid:{uuid.uuid4()}"
-        txt = _set_xml_attr(txt, "xmp:Rating", "5" if n_int in kf_set else "0")
-        txt = _set_xml_attr(txt, "xmp:MetadataDate", now_iso)
+        if 'xmp:Rating="' in txt:
+            txt = _set_xml_attr(txt, "xmp:Rating", "5" if n_int in kf_set else "0")
+        if 'xmp:MetadataDate="' in txt:
+            txt = _set_xml_attr(txt, "xmp:MetadataDate", now_iso)
         if "xmp:ModifyDate" in txt:
             txt = _set_xml_attr(txt, "xmp:ModifyDate", dt_iso)
         if "xmp:CreateDate" in txt:
@@ -751,6 +775,12 @@ def cmd_inject_xmp(args):
             vals_str, is_float = signed_style[key]
             sample = next((v for v in vals_str if v.startswith("+") or v.startswith("-")), vals_str[0])
             txt = _set_xml_attr(txt, f"crs:{key}", _format_like(interp_map[key][idx], sample, is_float=is_float))
+        if morph_tc and tc_frame_y is not None:
+            if 'crs:ToneCurveName2012="' in txt:
+                txt = _set_xml_attr(txt, "crs:ToneCurveName2012", "Custom")
+            li_lines = "\n".join(f"     <rdf:li>{int(gx)}, {int(gy)}</rdf:li>" for gx, gy in zip(tc_grid_x, tc_frame_y[idx]))
+            tc_block = f"<crs:ToneCurvePV2012>\n    <rdf:Seq>\n{li_lines}\n    </rdf:Seq>\n   </crs:ToneCurvePV2012>"
+            txt = re.sub(r"<crs:ToneCurvePV2012>.*?</crs:ToneCurvePV2012>", tc_block, txt, count=1, flags=re.S)
 
         # Strict XML validation before touching disk!
         ET.fromstring(txt.encode("utf-8"))
@@ -962,12 +992,12 @@ def _has_videotoolbox():
         return False
 
 
-def _probe_vt_support(w, h, fps):
+def _probe_vt_support(w, h, fps, cbr=False):
     cmd = [
         "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
         "-f", "lavfi", "-i", f"color=black:s={w}x{h}:r={fps}:d=0.12",
         "-c:v", "hevc_videotoolbox", "-profile:v", "main10", "-pix_fmt", "p010le",
-        "-b:v", "50M", "-frames:v", "2", "-f", "mp4", "/dev/null",
+        "-b:v", "75M" if cbr else "50M", *(["-constant_bit_rate", "1"] if cbr else []), "-frames:v", "2", "-f", "mp4", "/dev/null",
     ]
     return subprocess.call(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0
 
@@ -988,29 +1018,55 @@ def _compute_crop(W, H, aspect):
     return (H - th) // 2, (H - th) // 2 + th, (W - tw) // 2, (W - tw) // 2 + tw, tw, th
 
 
+DELIVERY_MBPS = {"8K": 300, "4K": 75, "FHD": 20}
+DEFAULT_TARGETS = ",".join(DELIVERY_MBPS)
+FOUR_K_RANGE = (65, 80)
+
+
+def _video_rate(stream):
+    label = _delivery_label(stream["width"],stream["height"])
+    raw = stream.get("bit_rate")
+    actual = int(raw)/1e6 if raw and str(raw).isdigit() else None
+    return {
+        "delivery_label": label,
+        "default_target_mbps": DELIVERY_MBPS.get(label),
+        "avg_mbps": round(actual, 3) if actual is not None else None,
+        "within_4k_range": (actual is not None and FOUR_K_RANGE[0] <= actual <= FOUR_K_RANGE[1])
+                           if label=="4K" else None,
+    }
+
+
 def _parse_spec_target(spec, src_w, src_h, aspect):
-    # format: "label:rate" e.g. "8k:400M", "4k:225M", "6k:crf17", "native:300M", "3840x2560:50M"
-    res_tok, rate_tok = spec.split(":", 1)
+    # A bare label uses the project preset. Explicit rates and CRF remain supported.
+    res_tok, _, rate_tok = spec.partition(":")
     rt = res_tok.lower()
     if rt in ("native", "src", "full"):
         tw, th = src_w, src_h
     elif "x" in rt:
         tw, th = [int(v) for v in rt.split("x", 1)]
     else:
-        long_map = {"8k": 7680, "6k": 6000, "4k": 3840, "2k": 2560, "1080p": 1920}
+        long_map = {"8k":7680, "6k":6000, "4k":3840, "2k":2560, "1080p":1920, "fhd":1920}
         if rt not in long_map:
-            raise ValueError(f"Unknown resolution token: {res_tok}")
-        tw = long_map[rt]
-        if aspect == "original":
-            th = int(round(tw * src_h / src_w))
-        else:
-            rw, rh = [int(x) for x in aspect.split(":")]
-            th = int(round(tw * rh / rw))
+            raise ValueError(f"Unknown resolution token: {rt}")
+        rw,rh = (src_w,src_h) if aspect=="original" else map(int,aspect.split(":"))
+        edge = long_map[rt]
+        tw = 2*round(edge*rw/(2*max(rw,rh)))
+        th = 2*round(edge*rh/(2*max(rw,rh)))
     tw -= tw % 2
     th -= th % 2
+    if not rate_tok:
+        label = _delivery_label(tw,th)
+        if label not in DELIVERY_MBPS:
+            raise ValueError(f"Specify an explicit bitrate for {res_tok}")
+        rate_tok = f"{DELIVERY_MBPS[label]}M"
     is_crf = rate_tok.lower().startswith("crf")
     rate_val = rate_tok[3:] if is_crf else rate_tok
     return tw, th, is_crf, rate_val
+
+
+def _delivery_label(w,h):
+    labels = {7680:"8K",6000:"6K",3840:"4K",2560:"2K",1920:"FHD"}
+    return labels.get(max(w,h),f"{w}x{h}")
 
 
 def _build_encoder_args(encoder, is_crf, rate_val, preset, fps, w, h):
@@ -1022,6 +1078,9 @@ def _build_encoder_args(encoder, is_crf, rate_val, preset, fps, w, h):
             args += ["-q:v", str(q)]
         else:
             args += ["-b:v", rate_val]
+            if (_delivery_label(w,h) == "4K" and rate_val == "75M"
+                    and _probe_vt_support(w,h,fps,cbr=True)):
+                args += ["-constant_bit_rate", "1"]
         return args
     # libx265 Main 10 software master
     xparams = "aq-mode=2:aq-strength=0.9:deblock=-1,-1:strong-intra-smoothing=0"
@@ -1041,13 +1100,32 @@ def _build_luts(np):
     return lut8_lin, lut16_srgb
 
 
-def _frame_to_yuv420p10le(path, is_p3, g_ev, l_field, rg_ev, bg_ev, crop, lut8_lin, lut16_srgb, p3_mat, use_local):
+def _frame_to_yuv420p10le(path, is_p3, g_ev, l_field, rg_ev, bg_ev, crop, lut8_lin, lut16_srgb, p3_mat, use_local, warp=None, fast=None):
     cv2, np, _, _ = _lazy_cv_stack()
     y0, y1, x0, x1 = crop
     bgr = cv2.imread(path, cv2.IMREAD_COLOR)
     if bgr is None:
         raise RuntimeError(f"Failed reading {path}")
-    bgr = bgr[y0:y1, x0:x1]
+    if warp is not None:
+        bgr = cv2.warpPerspective(bgr, warp @ np.array([[1,0,x0],[0,1,y0],[0,0,1.]]),
+            (x1-x0,y1-y0), flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP)
+    else:
+        bgr = bgr[y0:y1, x0:x1]
+    if fast is not None:
+        import ctypes
+        bgr = np.ascontiguousarray(bgr)
+        h,w = bgr.shape[:2]
+        gain = np.exp2([g_ev+rg_ev,g_ev,g_ev+bg_ev]).astype('f')
+        mat = np.ascontiguousarray(gain[:,None]*p3_mat if is_p3 else np.diag(gain),dtype='f')
+        local = None
+        if use_local and np.max(np.abs(l_field)) > .004:
+            local = np.exp2(cv2.resize(l_field.astype('f'),(w,h),interpolation=cv2.INTER_CUBIC))
+        out = np.empty(w*h*3//2,dtype='<u2')
+        def ptr(a):
+            return None if a is None else ctypes.c_void_p(a.ctypes.data)
+        assert lut8_lin.dtype == lut16_srgb.dtype == np.float32
+        fast(ptr(bgr),ptr(out),w,h,ptr(lut8_lin),ptr(lut16_srgb),ptr(mat),ptr(local),int(gain.max()>1.001))
+        return memoryview(out).cast('B')
     rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
     lin = lut8_lin[rgb]
 
@@ -1111,8 +1189,13 @@ def cmd_encode(args):
     os.makedirs(args.output_dir, exist_ok=True)
     out_paths = []
     for tw, th, is_crf, rval in targets:
-        rtag = f"crf{rval}" if is_crf else rval
-        out_paths.append(os.path.join(args.output_dir, f"{args.prefix}_{tw}x{th}_{args.fps}fps_{rtag}_h265.mp4"))
+        label = _delivery_label(tw,th)
+        path = os.path.join(args.output_dir, f"{args.prefix}_{label}.mp4")
+        if path in out_paths:
+            raise ValueError(f"Duplicate delivery label {label}. Use separate prefixes.")
+        if os.path.exists(path):
+            raise FileExistsError(f"{path} exists. Choose a new --prefix to retain earlier renders.")
+        out_paths.append(path)
 
     # Resolve primary encoder (test VT support at primary resolution!)
     primary_w, primary_h, primary_crf, primary_rate = targets[0]
@@ -1124,9 +1207,29 @@ def cmd_encode(args):
     else:
         enc_primary = args.encoder
 
+    warps = [None]*N
+    motion = None
+    if args.tripod:
+        os.makedirs(os.path.dirname(os.path.abspath(args.output)),exist_ok=True)
+        import tripod
+        band = tuple(map(float,args.tripod.split(',')))
+        data = tripod.scan(files,band,args.output+'.matches.json')
+        if (W,H) != (data['width'],data['height']):
+            raise ValueError("Source dimensions changed")
+        selected,scores = tripod.choose(data)
+        warps,motion = tripod.solve(data,args.motion_params or selected)
+        motion["held_out_p95_px"] = scores
+        np.save(args.output+'.warps.npy',warps)
+        print(motion,flush=True)
+    fast = None
+    if args.fast_colour:
+        import ctypes
+        fast = ctypes.CDLL(os.path.join(os.path.dirname(os.path.abspath(__file__)),'fast_colour.dylib')).convert
+        fast.restype = None
+        cv2.setNumThreads(2)
     # Primary FFmpeg command (receives compact yuv420p10le directly!)
     enc_args = _build_encoder_args(enc_primary, primary_crf, primary_rate, args.preset, args.fps, primary_w, primary_h)
-    vf_args = ["-vf", f"scale={primary_w}:{primary_h}:flags=lanczos"] if (primary_w != tw0 or primary_h != th0) else []
+    vf_args = ["-vf", f"scale={primary_w}:{primary_h}:flags=lanczos,setsar=1"] if (primary_w != tw0 or primary_h != th0) else []
     cmd = [
         "ffmpeg", "-y", "-hide_banner", "-loglevel", "warning",
         "-f", "rawvideo", "-pix_fmt", "yuv420p10le", "-s", f"{tw0}x{th0}", "-r", str(args.fps),
@@ -1145,7 +1248,7 @@ def cmd_encode(args):
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
     tasks = [
         (files[i], is_p3, float(plan["global_ev_corr"][i]), plan["local_ev_field"][i],
-         float(plan["rg_corr"][i]), float(plan["bg_corr"][i]), crop, lut8_lin, lut16_srgb, p3_mat, not args.no_local)
+         float(plan["rg_corr"][i]), float(plan["bg_corr"][i]), crop, lut8_lin, lut16_srgb, p3_mat, not args.no_local, warps[i], fast)
         for i in range(N)
     ]
     with ThreadPoolExecutor(max_workers=2) as ex:
@@ -1173,7 +1276,7 @@ def cmd_encode(args):
         dcmd = [
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "warning",
             "-i", out_paths[0],
-            "-vf", f"scale={tw}:{th}:flags=lanczos",
+            "-vf", f"scale={tw}:{th}:flags=lanczos,setsar=1",
             *eargs,
             "-color_primaries", "bt709", "-color_trc", "iec61966-2-1", "-colorspace", "bt709", "-color_range", "tv",
             "-movflags", "+faststart",
@@ -1182,8 +1285,17 @@ def cmd_encode(args):
         subprocess.check_call(dcmd)
         derived_info.append({"path": out_paths[k], "encoder": enc_k, "elapsed_sec": round(time.time() - tk0, 2)})
 
+    rates = []
+    for path, (_, _, crf, rate) in zip(out_paths, targets):
+        probe = subprocess.check_output(["ffprobe","-v","error","-select_streams","v:0",
+            "-show_entries","stream=width,height,bit_rate","-of","json",path],text=True)
+        measured = _video_rate(json.loads(probe)["streams"][0])
+        rates.append({"path":path, "requested": "crf"+rate if crf else rate, **measured})
+        if measured["within_4k_range"] is False:
+            print(f"WARNING: {path} outside 65–80 Mbps video range: {measured['avg_mbps']}",file=sys.stderr)
     summary = {
-        "frames": N,
+        "rates":rates,
+        "frames": N, "tripod": motion, "fast_colour": args.fast_colour,
         "crop": {"src": [W, H], "used": [tw0, th0], "offset_xy": [x0, y0], "aspect": args.aspect},
         "primary": {"path": out_paths[0], "encoder": enc_primary, "elapsed_sec": round(primary_sec, 2),
                     "fps": round(N / max(primary_sec, 1e-6), 3)},
@@ -1228,7 +1340,8 @@ def cmd_verify(args):
             "fps": stream.get("r_frame_rate"),
             "nb_frames": int(stream.get("nb_frames", 0)),
             "duration_s": round(dur, 3),
-            "avg_mbps": round(int(fmt.get("bit_rate", 0)) / 1e6, 2),
+            **_video_rate(stream),
+            "container_mbps": round(int(fmt.get("bit_rate", 0)) / 1e6, 3),
             "color": {
                 "space": stream.get("color_space"),
                 "primaries": stream.get("color_primaries"),
@@ -1280,6 +1393,12 @@ def cmd_verify(args):
         "contact_sheet": os.path.abspath(sheet_path),
     }
     _write_json(args.output, report)
+    outside = [r["path"] for r in results if r["within_4k_range"] is False]
+    if outside:
+        message = "4K video average outside 65–80 Mbps or unavailable: " + ", ".join(outside)
+        if args.require_delivery_rates:
+            raise ValueError(message)
+        print("WARNING: "+message,file=sys.stderr)
     print(f"Success! Verified {len(results)} video(s); decoded {arr.shape[0]} frames, HF d2 RMS={d2_rms:.5f} EV. Report: {args.output}")
 
 
@@ -1341,20 +1460,26 @@ def main():
     p_enc.add_argument("--plan", required=True)
     p_enc.add_argument("--output-dir", required=True)
     p_enc.add_argument("--prefix", default="timelapse")
-    p_enc.add_argument("--targets", required=True, help='Comma-separated specs, e.g. "native:400M,4k:225M" or "6k:crf17"')
-    p_enc.add_argument("--aspect", default="3:2", help='e.g. "3:2", "16:9", or "original"')
+    p_enc.add_argument("--targets", default=DEFAULT_TARGETS,
+                       help="Default 8K,4K,FHD (300,75,20 Mbps). Subsets and overrides such as 4K,FHD or 6k:crf17 work.")
+    p_enc.add_argument("--aspect", default="original", help='e.g. "3:2", "16:9", or "original"')
     p_enc.add_argument("--fps", type=int, default=25)
     p_enc.add_argument("--encoder", choices=["auto", "videotoolbox", "libx265"], default="auto")
     p_enc.add_argument("--preset", default="fast")
     p_enc.add_argument("--no-local", action="store_true")
     p_enc.add_argument("--limit", type=int, default=0)
     p_enc.add_argument("--output", required=True)
+    p_enc.add_argument("--tripod",help="Static horizontal band, e.g. 0.39,0.53")
+    p_enc.add_argument("--motion-params",type=int,choices=[2,4,5],help="Override automatic model selection")
+    p_enc.add_argument("--fast-colour",action="store_true")
     p_enc.set_defaults(func=cmd_encode)
 
     p_ver = sub.add_parser("verify", help="Verify final MP4 metadata, fast contact sheet & decoded smoothness.")
     p_ver.add_argument("--videos", nargs="+", required=True)
     p_ver.add_argument("--sheet", default="")
     p_ver.add_argument("--output", required=True)
+    p_ver.add_argument("--require-delivery-rates", action="store_true",
+                       help="Fail verification if a 4K video stream is outside 65–80 Mbps.")
     p_ver.set_defaults(func=cmd_verify)
 
     args = ap.parse_args()

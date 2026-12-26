@@ -21,6 +21,44 @@
 
 - Standard HEVC **Level 6.2** caps frame area at `35.65 MP` (`8192×4320`). Uncropped 3:2 8K (`7680×5120` = `39.32 MP`) exceeds Level 6.2; `libx265` marks it **Level 8.5**. Most software decoders (DaVinci Resolve, IINA, VLC, FFmpeg) play it smoothly, while some hardware decoders reject it.
 - On Apple Silicon, `encode --encoder auto` actively probes `hevc_videotoolbox -profile:v main10 -pix_fmt p010le` at the target resolution before committing; if rejected, it falls back cleanly to `libx265`.
-- Practical bitrate guidance (25 fps landscape time-lapse):
-  - **Archival master**: `4k:crf16` / `8k:250M–400M`
-  - **Balanced delivery**: `4k:40M–80M` / `6k:80M–150M` (`crf17–18`)
+
+## Tripod landscapes
+
+Inspect the beginning, middle and end. For locked shots, pick a horizontal band of distant, textured rock, skyline or buildings spanning the frame. Exclude moving clouds, water, grass, reflections and celestial objects. Values are fractions of frame height measured from the top. Change the example band for each project. Omit tripod mode on deliberate camera moves, strong parallax or scenes with no reliable anchors.
+
+From the skill folder, build the optional CPU colour path once on macOS. Omit the build and --fast-colour to use the portable NumPy path.
+
+```sh
+clang++ -std=c++17 -O3 -ffast-math -shared scripts/fast_colour.cpp -o scripts/fast_colour.dylib
+uv run scripts/timelapse_cli.py encode --plan out/stage2_plan.npz --output-dir out \
+  --tripod 0.39,0.53 --fast-colour --aspect original --fps 25 --prefix locked \
+  --targets 8K,4K,FHD --output out/encode.json
+uv run scripts/timelapse_cli.py verify --require-delivery-rates --videos out/locked*.mp4 --output out/verify.json
+uv run scripts/check_tripod.py --plan out/stage2_plan.npz --videos out/locked*.mp4 \
+  --points '[[0.146,0.463],[0.274,0.503],[0.448,0.473],[0.541,0.478],[0.689,0.446],[0.874,0.461]]' \
+  --output out/motion.json
+```
+
+The last step requires full-length matching-aspect videos. Replace the example normalized x,y coordinates with independent, fixed details distributed across the shot. Compare adjacent-frame median landmark displacement RMS, P95 and peak in source pixels. Inspect the worst frame pairs and first/middle/last frames. Brightness d2 is a separate metric. If the source is already stable at the measurement floor, skip geometric processing. Check soft frames separately, since registration cannot restore exposure blur.
+
+The encoder compares every frame to the middle image using up to 24 bandpass-filtered patches with normalized correlation and a subpixel peak fit. Three-fold validation selects the simplest model with sufficient improvement (at least 20% and 0.08 px in P95). Override with --motion-params 2 for translation, 4 for similarity, or 5 to add one horizontal perspective coefficient. Review the recorded scores. The search radius is 24 source pixels. Weak consensus or zoom above 2% stops the job. Inspect the frame and change the band or split the sequence before retrying. Avoid applying a second stabilizer in the editor.
+
+The encoder saves .matches.json and .warps.npy alongside the encode report. Matrices map output coordinates back into the source before aspect cropping. One constant zoom covers the sequence with bicubic interpolation margins. The native master is encoded once. Lower resolutions inherit the correction from that master.
+ 
+## Delivery names and long edge
+
+Use PREFIX_8K.mp4, PREFIX_4K.mp4 and PREFIX_FHD.mp4. Keep dimensions, frame rate, bitrate and codec in reports. Preserve original aspect by default with no padding or cropping. Treat 8K, 4K, FHD (also 1080p) as long-edge targets of 7680, 3840 and 1920 pixels respectively. Round the short edge to the nearest even pixel. For 3:2 these produce 7680×5120, 3840×2560 and 1920×1280. Only change aspect on explicit request. Use --targets "8K,4K,FHD" --aspect original for this three-version delivery. Check achieved average bitrate in ffprobe. Use two-pass x265 if hardware encoding misses the target materially.
+
+## Delivery video bitrates · v0.2.0
+
+All masters and music edits use the same long-edge presets. The encoder defaults to all three. Use `--targets 4K,FHD` for a subset. Explicit rates are available for user overrides.
+
+| Long edge | Label | Target video Mbps |
+|---|---|---:|
+| 7680 | 8K | 300 |
+| 3840 | 4K | 75 |
+| 1920 | FHD | 20 |
+
+For 4K, verify a full-duration video-stream average of 65–80 Mbps, including any black end card. Run `verify --require-delivery-rates` on the final files. The report separates video rate from container rate including audio. For custom music renders, carry these presets into the final encoding step. Prefer two-pass x265 when a static outro causes undershoot. Recheck before replacing previous versions. Retain full source aspect by default.
+
+For the 4K 75 Mbps preset, VideoToolbox probes constant bitrate support. If supported it enables this mode. Always recheck measured average after rendering.

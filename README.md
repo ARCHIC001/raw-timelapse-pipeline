@@ -47,3 +47,19 @@ See [examples/sample_run.sh](./examples/sample_run.sh) and [SKILL.md](./SKILL.md
 ## License
 
 MIT — see [LICENSE](./LICENSE).
+
+## Tripod stabilization
+
+See the [landscape workflow](references/workflow-notes.md#tripod-landscapes) for static-band selection, model validation, accelerated colour conversion and decoded checks.
+
+## Delivery video bitrates · v0.2.0
+
+All masters and music edits use the same long-edge presets. The encoder defaults to all three. Use `--targets 4K,FHD` for a subset. Explicit rates are available for user overrides.
+
+| Long edge | Label | Target video Mbps |
+|---|---|---:|
+| 7680 | 8K | 300 |
+| 3840 | 4K | 75 |
+| 1920 | FHD | 20 |
+
+For 4K, verify a full-duration video-stream average of 65–80 Mbps, including any black end card. Run `verify --require-delivery-rates` on the final files. The report separates video rate from container rate including audio. For custom music renders, carry these presets into the final encoding step. Prefer two-pass x265 when a static outro causes undershoot. Recheck before replacing previous versions. Retain full source aspect by default.

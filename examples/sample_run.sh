@@ -42,11 +42,11 @@ $CLI encode \
   --plan "$WORK_DIR/stage2_plan.npz" \
   --output-dir "$OUT_DIR" \
   --prefix timelapse \
-  --targets "native:400M,4k:225M" \
-  --aspect 3:2 --fps 25 --encoder auto \
+  --targets "8K,4K,FHD" \
+  --aspect original --fps 25 --encoder auto \
   --output "$WORK_DIR/encode.json"
 
 # 6. Verify specs, contact sheet & decoded smoothness
-$CLI verify \
+$CLI verify --require-delivery-rates \
   --videos "$OUT_DIR"/timelapse_*.mp4 \
   --output "$WORK_DIR/verify.json"

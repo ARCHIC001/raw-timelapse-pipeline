@@ -20,3 +20,5 @@ output_videos/
 *.png
 .DS_Store
 ._*
+
+scripts/fast_colour.dylib
